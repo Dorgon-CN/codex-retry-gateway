@@ -4,6 +4,7 @@
   "upstream_base_url": "https://api.openai.com",
   "request_body_limit_bytes": 104857600,
   "endpoints": ["/responses", "/chat/completions", "/v1/responses", "/v1/chat/completions"],
+  "intercept_enabled": true,
   "intercept_rule_mode": "reasoning_tokens",
   "reasoning_match_mode": "formula_518n_minus_2",
   "reasoning_equals": [516, 1034, 1552],

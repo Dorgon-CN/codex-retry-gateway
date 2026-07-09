@@ -702,6 +702,7 @@ async function verifyRenderedUiEvidenceDetailsBehavior(uiHtml) {
     "reasoningEqualsField",
     "reasoningEqualsHint",
     "reasoningMatchModeSelect",
+    "interceptEnabledInput",
     "interceptRuleModeReasoningTokensInput",
     "interceptRuleModeFinalOnlyInput",
     "interceptStreamingInput",
@@ -2285,6 +2286,10 @@ async function verifyRenderedUiEvidenceDetailsBehavior(uiHtml) {
     .at(-1);
   assert(saveConfigCall, "saveConfig 未请求 /api/config");
   const savedPayload = JSON.parse(saveConfigCall.body);
+  assert(
+    savedPayload.intercept_enabled === true,
+    "saveConfig 未提交 intercept_enabled",
+  );
   assert(
     savedPayload.intercept_streaming === true,
     "saveConfig 未提交 intercept_streaming",
@@ -3872,6 +3877,10 @@ async function run() {
       "intercept_streaming 默认应开启",
     );
     assert(
+      statusBeforeUiRefresh.config?.intercept_enabled === true,
+      "intercept_enabled 默认应开启",
+    );
+    assert(
       statusBeforeUiRefresh.config?.intercept_non_streaming === true,
       "intercept_non_streaming 默认应开启",
     );
@@ -3992,6 +4001,14 @@ async function run() {
       "管理页缺少主动探针分钟频率输入框",
     );
     assert(uiHtml.includes('id="probeRunButton"'), "管理页缺少立即探测按钮");
+    assert(
+      uiHtml.includes('id="interceptEnabledInput"'),
+      "管理页缺少拦截总开关",
+    );
+    assert(
+      uiHtml.includes("仍观察并记录规则命中"),
+      "管理页拦截总开关说明应标明关闭后仍观察命中",
+    );
     assert(
       uiHtml.includes('id="interceptStreamingInput"'),
       "管理页缺少流式拦截复选框",
@@ -5009,6 +5026,127 @@ async function run() {
         "流式与非流式至少选择一个",
       ),
       "流式与非流式都关闭时后端应返回拦截目标校验错误",
+    );
+
+    const interceptDisabledConfigResponse = await fetch(
+      `http://127.0.0.1:${gatewayPort}/__codex_retry_gateway/api/config`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          intercept_enabled: false,
+          intercept_streaming: true,
+          intercept_non_streaming: true,
+          stream_action: "continuation_recovery",
+          guard_retry_attempts: 1,
+        }),
+      },
+    );
+    assert(
+      interceptDisabledConfigResponse.status === 200,
+      `关闭拦截总开关失败: ${interceptDisabledConfigResponse.status}`,
+    );
+    const interceptDisabledStatus = await fetch(
+      `http://127.0.0.1:${gatewayPort}/__codex_retry_gateway/api/status`,
+    ).then((response) => response.json());
+    assert(
+      interceptDisabledStatus.config?.intercept_enabled === false &&
+        interceptDisabledStatus.config?.intercept_streaming === true &&
+        interceptDisabledStatus.config?.intercept_non_streaming === true,
+      "关闭总开关时应保留原有流式/非流式细项配置",
+    );
+    const beforeDisabledPassThroughMetrics = interceptDisabledStatus.metrics;
+    const disabledNonStreamResponse = await fetch(
+      `http://127.0.0.1:${gatewayPort}/responses`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-5.4",
+          test_response_model: "gpt-5.4",
+          test_reasoning_tokens: 516,
+        }),
+      },
+    );
+    const disabledNonStreamBody = await disabledNonStreamResponse.json();
+    assert(
+      disabledNonStreamResponse.status === 200,
+      `关闭总开关后非流式命中应透明透传: ${disabledNonStreamResponse.status}`,
+    );
+    assert(
+      disabledNonStreamBody?.usage?.output_tokens_details?.reasoning_tokens === 516,
+      "关闭总开关后非流式透传体不正确",
+    );
+    const disabledStreamKey = "intercept-disabled-stream-pass-through";
+    const disabledStreamResponse = await readSseUntilClose(
+      `http://127.0.0.1:${gatewayPort}/responses`,
+      {
+        model: "gpt-5.5",
+        stream: true,
+        input: "关闭总开关时流式命中也应透明透传",
+        test_sequence_key: disabledStreamKey,
+        test_reasoning_sequence: [516],
+      },
+    );
+    assert(
+      disabledStreamResponse.status === 200,
+      `关闭总开关后流式命中应透明透传: ${disabledStreamResponse.status}`,
+    );
+    assert(
+      disabledStreamResponse.text.includes("reasoning_tokens"),
+      "关闭总开关后流式响应应保留上游 SSE 内容",
+    );
+    const afterDisabledPassThroughStatus = await fetch(
+      `http://127.0.0.1:${gatewayPort}/__codex_retry_gateway/api/status`,
+    ).then((response) => response.json());
+    assert(
+      afterDisabledPassThroughStatus.metrics.total_proxy_request_count ===
+        beforeDisabledPassThroughMetrics.total_proxy_request_count + 2,
+      "关闭总开关后请求仍应计入代理请求总数",
+    );
+    assert(
+      afterDisabledPassThroughStatus.metrics.bypassed_proxy_request_count ===
+        beforeDisabledPassThroughMetrics.bypassed_proxy_request_count,
+      "关闭总开关后纳入 endpoints 的请求不应按端点旁路计数",
+    );
+    assert(
+      afterDisabledPassThroughStatus.metrics.matched_response_count ===
+        beforeDisabledPassThroughMetrics.matched_response_count + 2,
+      "关闭总开关后仍应计入规则命中以便实时观察",
+    );
+    assert(
+      afterDisabledPassThroughStatus.metrics.blocked_response_count ===
+        beforeDisabledPassThroughMetrics.blocked_response_count,
+      "关闭总开关后不应继续计入实际拦截",
+    );
+    assert(
+      afterDisabledPassThroughStatus.metrics.continuation_recovery_count ===
+        beforeDisabledPassThroughMetrics.continuation_recovery_count,
+      "关闭总开关后不应触发续写恢复",
+    );
+    const disabledObserveLog = await fetch(
+      `http://127.0.0.1:${gatewayPort}/__codex_retry_gateway/api/logs`,
+    ).then((response) => response.json());
+    const disabledObserveText = JSON.stringify(disabledObserveLog);
+    assert(
+      disabledObserveText.includes("action=observe_only_disabled"),
+      "关闭总开关后实时日志应标明命中但未拦截",
+    );
+    const interceptReenabledConfigResponse = await fetch(
+      `http://127.0.0.1:${gatewayPort}/__codex_retry_gateway/api/config`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          intercept_enabled: true,
+          stream_action: "strict_502",
+          guard_retry_attempts: 5,
+        }),
+      },
+    );
+    assert(
+      interceptReenabledConfigResponse.status === 200,
+      `重新开启拦截总开关失败: ${interceptReenabledConfigResponse.status}`,
     );
 
     const streamOnlyConfigResponse = await fetch(

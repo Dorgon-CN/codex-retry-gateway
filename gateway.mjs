@@ -86,6 +86,7 @@ const DEFAULT_CONFIG = {
   upstream_base_url: "",
   request_body_limit_bytes: DEFAULT_REQUEST_BODY_LIMIT_BYTES,
   endpoints: ["/responses", "/chat/completions", "/v1/responses", "/v1/chat/completions"],
+  intercept_enabled: true,
   intercept_rule_mode: INTERCEPT_RULE_MODE_REASONING_TOKENS,
   reasoning_match_mode: REASONING_MATCH_MODE_FORMULA_518N_MINUS_2,
   reasoning_equals: [516, 1034, 1552],
@@ -4227,6 +4228,7 @@ async function loadConfig(configPath) {
   config.stream_action = legacyContinuationRuleMode
     ? STREAM_ACTION_CONTINUATION_RECOVERY
     : normalizeStreamAction(config.stream_action);
+  config.intercept_enabled = config.intercept_enabled !== false;
   config.intercept_streaming = config.intercept_streaming !== false;
   config.intercept_non_streaming = config.intercept_non_streaming !== false;
   config.guard_retry_attempts = normalizeGuardRetryAttempts(config.guard_retry_attempts);
@@ -5375,6 +5377,10 @@ function buildEditableConfig(currentConfig, payload) {
       ? normalizeReasoningMatchMode(currentConfig.reasoning_match_mode)
       : normalizeReasoningMatchMode(payload.reasoning_match_mode);
   const nextEndpoints = normalizeStringList(payload.endpoints, currentConfig.endpoints).map(normalizePath);
+  const nextInterceptEnabled =
+    payload.intercept_enabled === undefined
+      ? currentConfig.intercept_enabled !== false
+      : Boolean(payload.intercept_enabled);
   const nextStatusCode =
     payload.non_stream_status_code === undefined
       ? currentConfig.non_stream_status_code
@@ -5442,6 +5448,7 @@ function buildEditableConfig(currentConfig, payload) {
     reasoning_match_mode: nextReasoningMatchMode,
     reasoning_equals: nextReasoning,
     endpoints: nextEndpoints,
+    intercept_enabled: nextInterceptEnabled,
     intercept_streaming: nextInterceptStreaming,
     intercept_non_streaming: nextInterceptNonStreaming,
     non_stream_status_code: nextStatusCode,
@@ -6647,6 +6654,12 @@ function buildManagementHtml() {
                 <strong id="policySummaryValue">正在读取当前策略...</strong>
               </div>
 
+              <div class="inline-toggle rule-mode-toggle">
+                <input id="interceptEnabledInput" name="intercept_enabled" type="checkbox" />
+                <label for="interceptEnabledInput">启用拦截保护</label>
+              </div>
+              <div class="hint">关闭后 gateway 仍观察并记录规则命中，但只做透传，不续写恢复、不返回拦截 502；下方配置会保留，重新开启后继续生效。</div>
+
               <div class="setting-group">
                 <div class="setting-group-title">命中条件</div>
                 <div class="field rule-mode-field">
@@ -7272,6 +7285,7 @@ function buildManagementHtml() {
         reasoningEqualsField: document.getElementById('reasoningEqualsField'),
         reasoningEqualsHint: document.getElementById('reasoningEqualsHint'),
         reasoningMatchModeSelect: document.getElementById('reasoningMatchModeSelect'),
+        interceptEnabledInput: document.getElementById('interceptEnabledInput'),
         interceptRuleModeReasoningTokensInput: document.getElementById('interceptRuleModeReasoningTokensInput'),
         interceptRuleModeFinalOnlyInput: document.getElementById('interceptRuleModeFinalOnlyInput'),
         interceptStreamingInput: document.getElementById('interceptStreamingInput'),
@@ -7790,8 +7804,9 @@ function buildManagementHtml() {
       }
 
       function syncPolicySummaryFromForm() {
-        refs.policySummaryValue.textContent =
-          describeRuleTargetFromForm() + ' -> ' + describeStreamActionFromForm();
+        refs.policySummaryValue.textContent = refs.interceptEnabledInput.checked
+          ? describeRuleTargetFromForm() + ' -> ' + describeStreamActionFromForm()
+          : '观察模式：记录规则命中，但不续写恢复、不拦截响应';
       }
 
       function getInterceptRuleModeFromForm() {
@@ -7818,6 +7833,7 @@ function buildManagementHtml() {
           throw new Error('流式与非流式至少选择一个拦截目标。');
         }
         return {
+          intercept_enabled: refs.interceptEnabledInput.checked,
           intercept_rule_mode: getInterceptRuleModeFromForm(),
           intercept_streaming: interceptStreaming,
           intercept_non_streaming: interceptNonStreaming,
@@ -7947,6 +7963,7 @@ function buildManagementHtml() {
         refs.reasoningMatchModeSelect.value = config?.reasoning_match_mode === 'formula_518n_minus_2'
           ? 'formula_518n_minus_2'
           : 'manual';
+        refs.interceptEnabledInput.checked = config?.intercept_enabled !== false;
         const interceptRuleMode = config?.intercept_rule_mode === 'final_answer_only_high_xhigh'
             ? 'final_answer_only_high_xhigh'
             : 'reasoning_tokens';
@@ -8870,6 +8887,7 @@ function buildManagementHtml() {
       [
         refs.reasoningInput,
         refs.reasoningMatchModeSelect,
+        refs.interceptEnabledInput,
         refs.interceptRuleModeReasoningTokensInput,
         refs.interceptRuleModeFinalOnlyInput,
         refs.streamActionStrict502Input,
@@ -9380,7 +9398,7 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
           ? "reasoning_formula=518*n-2"
           : `reasoning_equals=${nextConfig.reasoning_equals.join(",")}`;
     runtime.logger(
-      `[config] updated intercept_rule_mode=${nextConfig.intercept_rule_mode} reasoning_match_mode=${nextConfig.reasoning_match_mode} rule_target=${ruleTarget} stream_action=${nextConfig.stream_action} retry_upstream_capacity_errors=${nextConfig.retry_upstream_capacity_errors !== false} endpoints=${nextConfig.endpoints.join(",")}`,
+      `[config] updated intercept_enabled=${nextConfig.intercept_enabled !== false} intercept_rule_mode=${nextConfig.intercept_rule_mode} reasoning_match_mode=${nextConfig.reasoning_match_mode} rule_target=${ruleTarget} stream_action=${nextConfig.stream_action} retry_upstream_capacity_errors=${nextConfig.retry_upstream_capacity_errors !== false} endpoints=${nextConfig.endpoints.join(",")}`,
     );
     const state = await readRuntimeState(runtime);
     jsonResponse(res, 200, {
@@ -10043,6 +10061,19 @@ function inspectSseChunk(state, chunk) {
   return { reasoning, payloads };
 }
 
+async function pipeUpstreamResponseToClient(upstreamResponse, res, onChunk = null) {
+  copyHeadersToClient(upstreamResponse.headers, res);
+  res.writeHead(upstreamResponse.status);
+  for await (const chunk of upstreamResponse.body) {
+    const chunkBuffer = Buffer.from(chunk);
+    if (typeof onChunk === "function") {
+      onChunk(chunkBuffer);
+    }
+    res.write(chunkBuffer);
+  }
+  res.end();
+}
+
 async function handleNonStreaming({
   runtime,
   config,
@@ -10071,6 +10102,7 @@ async function handleNonStreaming({
   applyInterceptExemptionToSample(reasoningSample, ruleMatch);
   const matched = ruleMatch.matched;
   const capacityRetryMatched =
+    config.intercept_enabled !== false &&
     config.retry_upstream_capacity_errors !== false &&
     isUpstreamCapacityErrorResponse(upstreamResponse, parsed, bodyBuffer);
 
@@ -10106,10 +10138,13 @@ async function handleNonStreaming({
   }
 
   if (matched) {
-    const shouldIntercept = config.intercept_non_streaming !== false;
+    const interceptEnabled = config.intercept_enabled !== false;
+    const shouldIntercept = interceptEnabled && config.intercept_non_streaming !== false;
     const canGuardRetry = shouldIntercept && requestTracking?.guardRetryRemaining > 0;
     if (config.log_match) {
-      const action = !shouldIntercept
+      const action = !interceptEnabled
+        ? "observe_only_disabled"
+        : !shouldIntercept
         ? "observe_only"
         : canGuardRetry
           ? `internal_retry remaining=${requestTracking.guardRetryRemaining}`
@@ -10299,7 +10334,8 @@ async function handleStreaming({
         recordInspectedResponse(monitor, observedReasoning, true, "stream");
         inspectedRecorded = true;
         setRequestTrackingOutcome(requestTracking, "inspected");
-        const shouldIntercept = config.intercept_streaming !== false;
+        const interceptEnabled = config.intercept_enabled !== false;
+        const shouldIntercept = interceptEnabled && config.intercept_streaming !== false;
         const canReturnBlockedStatus = strict502Mode;
         const canContinuationRecover =
           streamAction === STREAM_ACTION_CONTINUATION_RECOVERY &&
@@ -10315,7 +10351,9 @@ async function handleStreaming({
           !canContinuationRecover &&
           requestTracking?.guardRetryRemaining > 0;
         if (config.log_match) {
-          const action = !shouldIntercept || !canReturnBlockedStatus
+          const action = !interceptEnabled
+            ? "observe_only_disabled"
+            : !shouldIntercept || !canReturnBlockedStatus
             ? "observe_only"
             : canContinuationRecover
               ? `continuation_recovery remaining=${requestTracking.guardRetryRemaining}`
@@ -10440,7 +10478,8 @@ async function handleStreaming({
         inspectedRecorded = true;
       }
       setRequestTrackingOutcome(requestTracking, "inspected");
-      const shouldIntercept = config.intercept_streaming !== false;
+      const interceptEnabled = config.intercept_enabled !== false;
+      const shouldIntercept = interceptEnabled && config.intercept_streaming !== false;
       const canReturnBlockedStatus = strict502Mode || !wroteAnyChunk;
       const canContinuationRecover =
         streamAction === STREAM_ACTION_CONTINUATION_RECOVERY &&
@@ -10455,7 +10494,9 @@ async function handleStreaming({
         !canContinuationRecover &&
         requestTracking?.guardRetryRemaining > 0;
       if (config.log_match) {
-        const action = !shouldIntercept
+        const action = !interceptEnabled
+          ? "observe_only_disabled"
+          : !shouldIntercept
           ? "observe_only"
           : canContinuationRecover
             ? `continuation_recovery remaining=${requestTracking.guardRetryRemaining}`
@@ -10622,13 +10663,14 @@ async function proxyRequest(runtime, req, res) {
   requestTracking.localConfigModel = localConfigModel;
   const requestIsStream = Boolean(requestJson?.stream);
   const upstreamUrl = buildUpstreamUrl(config.upstream_base_url, incomingUrl);
+  const interceptEnabled = config.intercept_enabled !== false;
   const shouldInspect = matchPath(config, pathname);
   const preparedContinuationRequest = maybePrepareContinuationRecoveryRequestBody(
     config,
     pathname,
     requestJson,
     requestBody,
-    { shouldInspect, requestKind: requestTracking.request_kind },
+    { shouldInspect: interceptEnabled && shouldInspect, requestKind: requestTracking.request_kind },
   );
   requestJson = preparedContinuationRequest.requestJson;
   requestBody = preparedContinuationRequest.requestBody;
@@ -10639,7 +10681,7 @@ async function proxyRequest(runtime, req, res) {
       : null;
   requestTracking.strip_encrypted_reasoning_response =
     preparedContinuationRequest.autoAddedEncryptedReasoning === true ||
-    shouldStripEncryptedContentFromContinuationResponse(config, pathname, shouldInspect, requestJson);
+    shouldStripEncryptedContentFromContinuationResponse(config, pathname, interceptEnabled && shouldInspect, requestJson);
   let guardRetryAttemptsUsed = 0;
 
   while (true) {
@@ -10683,6 +10725,24 @@ async function proxyRequest(runtime, req, res) {
         (requestIsStream && !isJsonContentType(upstreamContentType));
 
       if (!shouldInspect) {
+        if (responseIsStream) {
+          await pipeUpstreamResponseToClient(upstreamResponse, res, (chunkBuffer) => {
+            const nowMs = Date.now();
+            markReasoningSampleFirstChunk(reasoningSample, nowMs);
+            markReasoningSampleFinalChunk(reasoningSample, nowMs);
+          });
+          finalizeModelInsights(runtime.monitor, pathname, modelContext);
+          recordBypassedProxyRequest(runtime.monitor, pathname);
+          setRequestTrackingOutcome(requestTracking, "bypassed");
+          applyModelContextToReasoningSample(reasoningSample, modelContext);
+          finalizeReasoningBehaviorSample(reasoningSample, structureAccumulator, {
+            final_action: "bypassed",
+            client_http_status: upstreamResponse.status,
+            latest_log_seq: runtime.monitor.next_log_seq - 1,
+          });
+          recordReasoningBehaviorSample(runtime, reasoningSample);
+          return;
+        }
         const body = Buffer.from(await upstreamResponse.arrayBuffer());
         if (body.length > 0) {
           reasoningSample.final_chunk_at_ms = Date.now();

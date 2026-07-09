@@ -84,6 +84,7 @@ $gatewayConfig = [ordered]@{
   upstream_base_url = $originalBaseUrl
   request_body_limit_bytes = [int](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "request_body_limit_bytes" -DefaultValue 104857600)
   endpoints = @($mergedEndpoints)
+  intercept_enabled = [bool](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "intercept_enabled" -DefaultValue $true)
   intercept_rule_mode = if ($legacyContinuationRuleMode) { "reasoning_tokens" } elseif ($existingInterceptRuleMode -eq "final_answer_only_high_xhigh") { "final_answer_only_high_xhigh" } else { "reasoning_tokens" }
   reasoning_match_mode = if ([string](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "reasoning_match_mode") -eq "manual") { "manual" } else { "formula_518n_minus_2" }
   reasoning_equals = Normalize-IntArray -Values (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "reasoning_equals") -Default @(516, 1034, 1552)

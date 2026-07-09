@@ -465,6 +465,7 @@ export async function installForCurrentProvider({
     upstream_base_url: originalBaseUrl,
     request_body_limit_bytes: normalizeRequestBodyLimitBytes(existingGatewayConfig?.request_body_limit_bytes),
     endpoints: mergedEndpoints,
+    intercept_enabled: existingGatewayConfig?.intercept_enabled !== false,
     intercept_rule_mode: legacyContinuationRuleMode
       ? DEFAULT_INTERCEPT_RULE_MODE
       : normalizeInterceptRuleMode(existingGatewayConfig?.intercept_rule_mode),
@@ -646,6 +647,11 @@ export async function launchUi({
       existingGatewayConfig.reasoning_match_mode = normalizeReasoningMatchMode(
         existingGatewayConfig.reasoning_match_mode,
       );
+      if (existingGatewayConfig.intercept_enabled === undefined) {
+        existingGatewayConfig.intercept_enabled = true;
+      } else {
+        existingGatewayConfig.intercept_enabled = existingGatewayConfig.intercept_enabled !== false;
+      }
       if (existingGatewayConfig.intercept_streaming === undefined) {
         existingGatewayConfig.intercept_streaming = true;
       }

@@ -345,6 +345,10 @@ macOS / Linux: ~/.codex-retry-gateway/config/config.json
   - `final_answer_only_high_xhigh`：实验收窄规则，仅当 `reasoning.effort` 为 `high` / `xhigh`，响应结构是 `final answer only`、未观察到 commentary、无 tool call、无 reasoning item，且 `reasoning_tokens` 为 `null/缺失` 或非 0 时命中；普通 `reasoning_tokens=0` 只观察落盘，不触发该实验规则
   - 两个模式二选一；效果不确定或以任务正确性优先时，使用 `reasoning_tokens`
   - `request_kind=context_compaction` 只有在 `reasoning_tokens=0` 时豁免；`516/1034/1552` 等命中值仍按当前规则处理，并受 `guard_retry_attempts` 控制
+- `intercept_enabled`
+  - 默认 `true`
+  - 总开关；设为 `false` 时 gateway 仍保持 Codex 配置和上游配置不变，并继续观察/记录规则命中，但只做透传，不续写恢复、不返回拦截状态
+  - 关闭总开关不会清空 `intercept_streaming`、`intercept_non_streaming`、`intercept_rule_mode`、`stream_action` 等细项配置；重新开启后继续按原配置生效
 - `continuation_marker_text`
   - 默认 `Continue thinking...`
   - `stream_action=continuation_recovery` 续写请求追加的 `phase=commentary` 标记文本
